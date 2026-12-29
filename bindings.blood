@@ -1,0 +1,189 @@
+namespace vamp_mysql
+
+// MariaDB Connector/C 3.x, little-endian LP64. The ABI in mariadb_stmt.h has
+// 112-byte MYSQL_BIND records. Bind points to *native* memory through execute/fetch.
+// The library copies the descriptors on bind. No pointer into Blood storage escapes.
+priv const BIND_WORDS: u64 = 14
+priv const TYPE_TINY: u64 = 1
+priv const TYPE_DOUBLE: u64 = 5
+priv const TYPE_NULL: u64 = 6
+priv const TYPE_LONG: u64 = 8
+priv const TYPE_BLOB: u64 = 252
+priv const TYPE_STRING: u64 = 254
+priv const MAX_COLUMNS: u64 = 64
+priv const CELL: u64 = 65536
+priv const LIMIT_BYTES: u64 = 16777216
+
+priv fn allocate(size: u64) -> u64 needs { Native } fails { sql.Error } {
+    let raw = Native.allocate(1, size)
+    if raw == 0 { fail .Internal }
+    raw
+}
+
+priv fn read(address: u64, size: u64) -> Vec<u8> needs { Native } {
+    let bytes = Vec.filled<u8>(size, 0)
+    if size != 0 { let _ = Native.copy(mut bytes, address, size) }
+    bytes
+}
+
+priv fn write(address: u64, data: [u8]) needs { Native } {
+    if !data.is_empty() { let _ = Native.put(address, data, data.len()) }
+}
+
+priv fn write_bits(address: u64, bits: u64) needs { Native } {
+    let bytes = std.bytes.Bytes.new()
+    bytes.push_u64_le(bits)
+    write(address, bytes.view_of())
+}
+
+priv fn parameter_size(value: sql.Val) -> u64 fails { sql.Error } {
+    match value {
+        .Text(text) => text.len(),
+        .Bytes(bytes) => bytes.len(),
+        .Null => 0,
+        .Bool(_) => 1,
+        .Int(_) | .Real(_) => 8,
+        .Ext { .. } => fail sql.Error.Usage,
+    }
+}
+
+priv fn parameter(value: sql.Val, address: u64) -> u64 needs { Native } fails { sql.Error } {
+    match value {
+        .Null => TYPE_NULL,
+        .Bool(flag) => {
+            write(address, [if flag { 1u8 } else { 0u8 }])
+            TYPE_TINY
+        },
+        .Int(n) => {
+            let bits = if n >= 0 { n.to_u64() } else { 18446744073709551615u64 - (-(n + 1)).to_u64() }
+            write_bits(address, bits)
+            TYPE_LONG
+        },
+        .Real(n) => { write_bits(address, std.f64.to_bits(n)); TYPE_DOUBLE },
+        .Text(text) => { write(address, text); TYPE_STRING },
+        .Bytes(bytes) => { write(address, bytes); TYPE_BLOB },
+        .Ext { .. } => fail sql.Error.Usage,
+    }
+}
+
+priv fn bind_and_execute(stmt: u64, values: [sql.Val]) needs { Native } fails { sql.Error } {
+    if values.len() > 256 || Native.params(stmt) != values.len() { fail .Usage }
+    let total = 0u64
+    for value in values {
+        let size = parameter_size(value)?
+        if size > LIMIT_BYTES - total { fail .Usage }
+        total += (size + 8) / 8 * 8
+        if total > LIMIT_BYTES { fail .Usage }
+    }
+    let memory = allocate(total + 8)?
+    defer Native.free(memory)
+    let records = Vec.filled<u64>(BIND_WORDS * values.len(), 0)
+    let address = memory
+    for i in 0..values.len() {
+        let size = parameter_size(values[i])?
+        let base = i * BIND_WORDS
+        records[base + 2] = address
+        records[base + 8] = size
+        records[base + 12] = parameter(values[i], address)?
+        address += (size + 8) / 8 * 8
+    }
+    if values.len() > 0 && Native.bind(stmt, mut records) != 0 { fail database_error(Native.reason(stmt)) }
+    if Native.execute(stmt) != 0 { fail database_error(Native.reason(stmt)) }
+}
+
+priv struct Field { name: str, kind: u64 }
+
+priv fn field(meta: u64, index: u32) -> Field needs { Native } fails { sql.Error } {
+    let at = Native.field(meta, index)
+    if at == 0 { fail .Decode }
+    // MYSQL_FIELD from mysql.h, through the type field, excluding the extension pointer.
+    let bytes = read(at, 116)
+    let name_ptr = std.bytes.load_u64_le(bytes, 0)
+    let length = std.bytes.load_u32_le(bytes, 72).to_u64()
+    if name_ptr == 0 || length > 4096 { fail .Decode }
+    let name = std.bytes.to_str(read(name_ptr, length)) ?? fail sql.Error.Decode
+    let charset = std.bytes.load_u32_le(bytes, 108)
+    let code = std.bytes.load_u32_le(bytes, 112)
+    let kind = match code {
+        1 | 2 | 3 | 8 | 9 | 13 => TYPE_LONG,
+        4 | 5 => TYPE_DOUBLE,
+        15 | 16 | 249 | 250 | 251 | 252 | 253 | 254 | 255 => if charset == 63 { TYPE_BLOB } else { TYPE_STRING },
+        _ => TYPE_STRING,
+    }
+    Field { name, kind }
+}
+
+priv fn cell(address: u64, size: u64, kind: u64) -> sql.Val needs { Native } fails { sql.Error } {
+    let bytes = read(address, size)
+    if kind == TYPE_BLOB { return .Bytes(bytes) }
+    if kind == TYPE_STRING { return .Text(std.bytes.to_str(bytes) ?? fail sql.Error.Decode) }
+    if size != 8 { fail .Decode }
+    if kind == TYPE_DOUBLE { return .Real(std.f64.from_bits(std.bytes.load_u64_le(bytes, 0))) }
+    .Int(std.bytes.load_i64_le(bytes, 0))
+}
+
+priv fn result_rows(stmt: u64, count: u64) -> sql.Rows needs { Native } fails { sql.Error } {
+    if count == 0 || count > MAX_COLUMNS { fail .Usage }
+    let meta = Native.metadata(stmt)
+    if meta == 0 { fail .Decode }
+    defer Native.release(meta)
+    let stride = CELL + 16
+    let memory = allocate(count * stride)?
+    defer Native.free(memory)
+    let rows = sql.Rows { columns: [], items: [] }
+    let records = Vec.filled<u64>(BIND_WORDS * count, 0)
+    let kinds: Vec<u64> = []
+    for i in 0..count {
+        let col = field(meta, i.to_u32())?
+        rows.columns.push(col.name.clone())
+        kinds.push(col.kind)
+        let base = i * BIND_WORDS
+        let address = memory + i * stride
+        records[base] = address           // length
+        records[base + 1] = address + 8   // NULL indicator
+        records[base + 2] = address + 16  // payload
+        records[base + 3] = address + 9   // conversion error
+        records[base + 8] = CELL
+        records[base + 12] = col.kind
+    }
+    if Native.result(stmt, mut records) != 0 { fail .Decode }
+    let budget = LIMIT_BYTES
+    loop {
+        let rc = Native.fetch(stmt)
+        if rc == 100 { break }
+        if rc == 101 { fail .Decode } // MYSQL_DATA_TRUNCATED
+        if rc != 0 { fail database_error(Native.reason(stmt)) }
+        if rows.items.len() == 50000 { fail .Decode }
+        let row = sql.Record { vals: [] }
+        for i in 0..count {
+            let address = memory + i * stride
+            let status = read(address, 10)
+            if status[8] != 0 { row.vals.push(.Null); continue }
+            let size = std.bytes.load_u64_le(status, 0)
+            if status[9] != 0 || size > CELL || size > budget { fail .Decode }
+            budget -= size
+            row.vals.push(cell(address + 16, size, kinds[i])?)
+        }
+        rows.items.push(row)
+    }
+    rows
+}
+
+priv fn execute(db: u64, kind: sql.BatchKind, text: str, params: [sql.Val]) -> sql.BatchOut
+    needs { Native } fails { sql.Error } {
+    if text.is_empty() || text.len() > 1048576 || text.contains("\0") { fail .Usage }
+    let stmt = Native.statement(db)
+    if stmt == 0 { fail .Connection }
+    defer { let _ = Native.dispose(stmt) }
+    if Native.prepare(stmt, text, text.len()) != 0 { fail database_error(Native.reason(stmt)) }
+    let count = Native.fields(stmt).to_u64()
+    if (kind == .Exec) != (count == 0) || count > MAX_COLUMNS { fail .Usage }
+    bind_and_execute(stmt, params)?
+    if Native.fields(stmt).to_u64() != count { fail .Decode }
+    if kind == .Exec {
+        let changed = Native.changes(stmt)
+        if changed > 9223372036854775807 { fail .Decode }
+        return .Exec { changes: changed.to_i64() }
+    }
+    .Rows { rows: result_rows(stmt, count)? }
+}

@@ -1,0 +1,47 @@
+namespace vamp_mysql
+
+priv fn fixture() -> Config needs { std.sys.Env } {
+    Config { endpoint: .Socket(std.sys.Env.var("VAMP_MYSQL_TEST_SOCKET") ?? ""),
+             user: "root", password: "", database: "vamp_fixture" }
+}
+
+test "configuration rejects implicit TCP, embedded terminators and relative paths" {
+    provide { Native } {
+        let config = Config { endpoint: .Socket("not-absolute"), database: "test", user: "user", password: "" }
+        assert (try connect(config)) is .Err(.Usage)
+        config.endpoint = .Tls { host: "localhost", port: 3306, ca: "" }
+        assert (try connect(config)) is .Err(.Usage)
+        config.user = "bad\0value"
+        assert (try connect(config)) is .Err(.Usage)
+        std.r#test.assert_eq("client series", Native.version() / 10000, 3u64)
+    }
+}
+
+test "an explicitly provided disposable MySQL socket accepts a connection" {
+    provide { Native, std.sys.SystemEnv } {
+        if std.sys.Env.var("VAMP_MYSQL_TEST_SOCKET") is .None { std.r#test.skip("set VAMP_MYSQL_TEST_SOCKET") }
+        let db = connect(fixture())?
+        defer Native.close(db)
+    }
+}
+
+test "loopback TLS requires a trusted certificate and a matching host" {
+    provide { Native, std.sys.SystemEnv } {
+        let value = std.sys.Env.var("VAMP_MYSQL_TEST_TLS_PORT") ?? ""
+        if value.is_empty() { std.r#test.skip("set VAMP_MYSQL_TEST_TLS_PORT for the disposable TLS fixture") }
+        let port = value.parse_u64()?
+        assert port > 0 && port <= 65535
+        let ca = std.sys.Env.var("VAMP_MYSQL_TEST_CA") ?? fail std.NotFound {}
+        let password = std.sys.Env.var("VAMP_MYSQL_TEST_PASSWORD") ?? fail std.NotFound {}
+        let config = Config {
+            endpoint: .Tls { host: "127.0.0.1", port: port.to_u16(), ca: "/unavailable-ca.pem" },
+            user: "fixture", password, database: "vamp_fixture",
+        }
+        assert (try connect(config)) is .Err(.Connection)
+        config.endpoint = .Tls { host: "127.0.0.1", port: port.to_u16(), ca }
+        provide { Open(config) } {
+            let phrase = "verified"
+            assert sql"SELECT CAST($phrase AS CHAR)".scalar<str>()? == phrase
+        }
+    }
+}

@@ -1,0 +1,19 @@
+Package {
+    name: "vamp_mysql"
+    version: "0.0.1"
+    caps: [.Clock]
+    deps: [Dep { name: "sql", source: .Blood, caps: [.Clock] }]
+    test_caps: [.Clock, .Env, .Stdio]
+    ffi: Ffi {
+        symbols: [
+            "mysql_init", "mysql_options", "mysql_real_connect", "mysql_close", "mysql_get_ssl_cipher",
+            "mysql_real_query", "mysql_errno", "mysql_get_client_version",
+            "mysql_stmt_init", "mysql_stmt_close", "mysql_stmt_prepare", "mysql_stmt_execute",
+            "mysql_stmt_param_count", "mysql_stmt_field_count", "mysql_stmt_affected_rows",
+            "mysql_stmt_errno", "mysql_stmt_bind_param", "mysql_stmt_bind_result",
+            "mysql_stmt_fetch", "mysql_stmt_result_metadata", "mysql_fetch_field_direct",
+            "mysql_free_result", "calloc", "free", "memmove", "memcpy"
+        ]
+        common: Link { libs: ["mariadb"] }
+    }
+}

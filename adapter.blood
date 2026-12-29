@@ -1,0 +1,142 @@
+namespace vamp_mysql
+
+@derive(Copy)
+priv struct State {
+    db: u64
+    next: u64 = 1
+    active: u64 = 0
+    owner: u64 = 0
+    failed: bool = false
+}
+
+// The public query path is always prepared. Only our transaction-control strings use this API.
+priv fn control(db: u64, command: str) needs { Native } fails { sql.Error } {
+    if Native.query(db, command, command.len()) != 0 { fail database_error(Native.error(db)) }
+}
+
+priv fn check_tx(state: State, tx: sql.TxScope) fails { sql.Error } {
+    match tx {
+        .Auto => if state.active != 0 { fail sql.Error.Busy },
+        .In(id) => {
+            if id == 0 || state.active != id || state.failed || state.owner != std.tasks.job_id() { fail .Transaction }
+        },
+    }
+}
+
+// MySQL commits implicitly around DDL. Keep it out of managed transactions and
+// reserve transaction controls for Db so unrelated jobs cannot take ownership.
+priv fn allowed(text: str, in_tx: bool) -> bool {
+    let clean = text.trim()
+    let end = 0u64
+    while end < clean.len() && std.text.is_ascii_alpha(clean.byte(end)) { end += 1 }
+    if end == 0 || end == clean.len() || !std.text.is_ascii_space(clean.byte(end)) { return false }
+    let word = clean[0..end]
+    for verb in ["SELECT", "INSERT", "UPDATE", "DELETE", "REPLACE", "WITH"] {
+        if word.eq_ignore_ascii_case(verb) { return true }
+    }
+    if in_tx { return false }
+    for verb in ["CREATE", "DROP", "ALTER", "TRUNCATE", "RENAME", "SHOW", "DESCRIBE", "EXPLAIN"] {
+        if word.eq_ignore_ascii_case(verb) { return true }
+    }
+    false
+}
+
+priv fn run_one(mut state: State, tx: sql.TxScope, kind: sql.BatchKind, text: str, params: [sql.Val])
+    -> sql.BatchOut needs { Native } fails { sql.Error } {
+    check_tx(state, tx)?
+    if !allowed(text, state.active != 0) { fail .Usage }
+    match try execute(state.db, kind, text, params) {
+        .Ok(out) => out,
+        .Err(reason) => {
+            if state.active != 0 { state.failed = true }
+            fail reason
+        },
+    }
+}
+
+priv fn begin_tx(mut state: State, mode: sql.TxMode) -> u64 needs { Native } fails { sql.Error } {
+    if state.active != 0 { fail .Busy }
+    let command = match mode {
+        .Deferred | .Immediate => "START TRANSACTION",
+        .ReadOnly => "START TRANSACTION READ ONLY",
+        .Exclusive => fail sql.Error.Usage,
+    }
+    control(state.db, command)?
+    state.active = state.next
+    state.next += 1
+    state.owner = std.tasks.job_id()
+    state.failed = false
+    state.active
+}
+
+priv fn finish_tx(mut state: State, id: u64, commit: bool) needs { Native } fails { sql.Error } {
+    if id == 0 || id != state.active || state.owner != std.tasks.job_id() { fail .Transaction }
+    if commit && state.failed { fail .Transaction }
+    control(state.db, if commit { "COMMIT" } else { "ROLLBACK" })?
+    state.active = 0
+    state.failed = false
+}
+
+priv fn finish(state: std.sync.Mutex<State>, id: u64, commit: bool) needs { Native } fails { sql.Error } {
+    let result = std.sync.Mutex.with<State, Result<(), sql.Error>>(state, |mut local: State| -> Result<(), sql.Error> {
+        try finish_tx(mut local, id, commit)
+    })
+    if result is .Err(reason) { fail reason }
+}
+
+priv fn close_state(move state: std.sync.Mutex<State>) needs { Native } {
+    Native.close(std.sync.Mutex.into_inner<State>(move state).db)
+}
+
+priv fn open_state(config: Config) -> std.sync.Mutex<State> needs { Native } fails { sql.Error } {
+    std.sync.Mutex.new(State { db: connect(config)? })
+}
+
+/// One connection per layer. Open a separate layer for each independent database worker.
+pub layer Open(config: Config): sql.Db needs { Native } fails { sql.Error } {
+    let state: std.sync.Mutex<State> = open_state(config)?
+    defer close_state(move state)
+
+    fn dialect() -> sql.Dialect { .Mysql }
+
+    fn run(tx: sql.TxScope, kind: sql.BatchKind, s: str, params: [sql.Val], _stmt_id: u64)
+        -> sql.BatchOut fails { sql.Error } {
+        let result = std.sync.Mutex.with<State, Result<sql.BatchOut, sql.Error>>(
+            state, |mut local: State| -> Result<sql.BatchOut, sql.Error> {
+                try run_one(mut local, tx, kind, s, params)
+            })
+        match move result { .Ok(out) => move out, .Err(reason) => fail reason }
+    }
+
+    fn exec_script(s: str) fails { sql.Error } {
+        let result = std.sync.Mutex.with<State, Result<sql.BatchOut, sql.Error>>(
+            state, |mut local: State| -> Result<sql.BatchOut, sql.Error> {
+                try run_one(mut local, .Auto, .Exec, s, [])
+            })
+        if result is .Err(reason) { fail reason }
+    }
+
+    fn begin(mode: sql.TxMode) -> u64 fails { sql.Error } {
+        let result = std.sync.Mutex.with<State, Result<u64, sql.Error>>(state, |mut local: State| -> Result<u64, sql.Error> {
+            try begin_tx(mut local, mode)
+        })
+        match result { .Ok(id) => id, .Err(reason) => fail reason }
+    }
+
+    fn commit(tx_id: u64) fails { sql.Error } { finish(state, tx_id, true)? }
+    fn rollback(tx_id: u64) fails { sql.Error } { finish(state, tx_id, false)? }
+
+    fn run_savepoint(tx_id: u64, op: sql.SavepointOp, seq: u64) fails { sql.Error } {
+        if seq == 0 { fail .Usage }
+        let text = match op {
+            .Save => "SAVEPOINT vamp_$seq",
+            .Release => "RELEASE SAVEPOINT vamp_$seq",
+            .Rollback => "ROLLBACK TO SAVEPOINT vamp_$seq",
+        }
+        let result = std.sync.Mutex.with<State, Result<(), sql.Error>>(state, |mut local: State| -> Result<(), sql.Error> {
+            if (try check_tx(local, .In(tx_id))) is .Err(reason) { return .Err(reason) }
+            try control(local.db, text)
+        })
+        if result is .Err(reason) { fail reason }
+    }
+}

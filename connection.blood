@@ -1,0 +1,85 @@
+namespace vamp_mysql
+
+pub enum Endpoint {
+    Socket(str),
+    Tls { host: str, port: u16, ca: str },
+}
+
+pub struct Config {
+    endpoint: Endpoint
+    database: str
+    user: str
+    password: str
+    timeout_seconds: u32 = 5
+}
+
+priv fn terminated(s: str) -> Vec<u8> {
+    let text = std.bytes.of_str(s)
+    text.push(0)
+    text
+}
+
+priv fn checked(value: str) -> bool { !value.is_empty() && !value.contains("\0") }
+
+priv fn database_error(code: u32) -> sql.Error {
+    match code {
+        1062 => .UniqueViolation,
+        1451 | 1452 => .ForeignKeyViolation,
+        1048 | 1264 | 1406 | 3819 | 4025 => .Constraint,
+        1205 => .Timeout,
+        1213 => .Transaction,
+        1064 => .Syntax { at: 0 },
+        2002 | 2003 | 2006 | 2013 | 2055 => .Connection,
+        _ => .Internal,
+    }
+}
+
+priv fn option(db: u64, code: i32, value: [u8]) needs { Native } fails { sql.Error } {
+    if Native.set(db, code, value) != 0 { fail .Connection }
+}
+
+priv fn establish(config: Config, db: u64) needs { Native } fails { sql.Error } {
+    if !checked(config.user) || !checked(config.database) || config.password.contains("\0") ||
+       config.timeout_seconds == 0 || config.timeout_seconds > 120 { fail .Usage }
+    let timeout = [config.timeout_seconds.to_u8(), 0u8, 0u8, 0u8]
+    option(db, 0, timeout)?  // connect
+    option(db, 11, timeout)? // read
+    option(db, 12, timeout)? // write
+    option(db, 7, b"utf8mb4\0")?
+    option(db, 8, [0u8, 0, 0, 0])? // disable LOCAL INFILE
+    option(db, 20, [0u8])?          // never reconnect inside a transaction
+    let server = "localhost"
+    let number = 0u32
+    let path = ""
+    match config.endpoint {
+        .Socket(file) => {
+            if !file.starts_with("/") || file.contains("\0") || file.len() > 107 { fail .Usage }
+            option(db, 9, [2u8, 0, 0, 0])?
+            path = file.clone()
+        },
+        .Tls { host, port, ca } => {
+            if !checked(host) || port == 0 || !ca.starts_with("/") || ca.contains("\0") ||
+               config.password.is_empty() { fail .Usage }
+            option(db, 9, [1u8, 0, 0, 0])?
+            option(db, 27, terminated(ca))?
+            option(db, 21, [1u8])? // verify chain and hostname
+            option(db, 38, [1u8])? // require TLS
+            server = host.clone()
+            number = port.to_u32()
+        },
+    }
+    let connected = Native.connect(db, terminated(server), terminated(config.user), terminated(config.password),
+        terminated(config.database), number, terminated(path), 0)
+    if connected == 0 || (config.endpoint is .Tls && Native.cipher(db) == 0) { fail .Connection }
+}
+
+priv fn connect(config: Config) -> u64 needs { Native } fails { sql.Error } {
+    if Native.version() / 10000 != 3 { fail .Usage }
+    let db = Native.init(0)
+    if db == 0 { fail .Connection }
+    if (try establish(config, db)) is .Err(reason) {
+        Native.close(db)
+        fail reason
+    }
+    db
+}

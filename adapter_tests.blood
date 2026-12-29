@@ -1,0 +1,94 @@
+namespace vamp_mysql
+
+test "session control and implicit DDL commits stay outside managed transactions" {
+    assert allowed("   select ?", true)
+    assert !allowed("ROLLBACK", false) && !allowed("SET autocommit = 1", true)
+    assert allowed("CREATE TABLE notes(id BIGINT)", false)
+    assert !allowed("DROP TABLE notes", true)
+    assert !allowed("SHOW TABLES", true)
+}
+
+test "MySQL 8 prepared parameters round-trip text, integers, real values, blobs and SQL NULL" {
+    provide { Native, std.sys.SystemEnv } {
+        if std.sys.Env.var("VAMP_MYSQL_TEST_SOCKET") is .None { std.r#test.skip("set VAMP_MYSQL_TEST_SOCKET") }
+        provide { Open(fixture()) } {
+            assert sql.Db.dialect() == .Mysql
+            sql.Db.exec_script("CREATE TEMPORARY TABLE samples (
+                id BIGINT PRIMARY KEY, label VARCHAR(512), score DOUBLE, payload BLOB, caption VARCHAR(200) NULL
+            ) ENGINE=InnoDB")?
+            let id = -43i64
+            let label = "A'B; ? café 🌙\0end"
+            let score = 3.25
+            let bytes: Vec<u8> = [0, 1, 255]
+            assert sql"INSERT INTO samples VALUES ($id, $label, $score, $bytes, NULL)".exec()? == 1
+            assert sql"SELECT label FROM samples WHERE id = $id".scalar<str>()? == label
+            assert sql"SELECT id FROM samples WHERE label = $label".scalar<i64>()? == id
+            assert sql"SELECT score FROM samples".scalar<f64>()? == score
+            assert sql"SELECT payload FROM samples".scalar<Vec<u8>>()? == bytes
+            let .Rows { rows } = sql.Db.run(.Auto, .Query, "SELECT id, caption FROM samples", [], 0)?
+                else { assert false; return }
+            assert rows.columns == ["id", "caption"]
+            assert rows.items[0].vals == [.Int(id), .Null]
+            assert (try sql"INSERT INTO samples(id) VALUES ($id)".exec()) is .Err(.UniqueViolation)
+            assert (try sql.exec("INSERT INTO samples(id) VALUES (?)", [])) is .Err(.Usage)
+            assert (try sql.exec("DELETE FROM samples; DELETE FROM samples", [])) is .Err
+            assert sql"SELECT COUNT(*) FROM samples".scalar<i64>()? == 1
+        }
+    }
+}
+
+test "transactions, savepoints and the ordinary Blood tx_write API share one connection" {
+    provide { Native, std.sys.SystemEnv } {
+        if std.sys.Env.var("VAMP_MYSQL_TEST_SOCKET") is .None { std.r#test.skip("set VAMP_MYSQL_TEST_SOCKET") }
+        provide { Open(fixture()) } {
+            sql.Db.exec_script("CREATE TEMPORARY TABLE accounts (n BIGINT) ENGINE=InnoDB")?
+            let _ = sql"INSERT INTO accounts VALUES (3)".exec()?
+            let tx = sql.Db.begin(.Deferred)?
+            let _ = sql.Db.run(.In(tx), .Exec, "UPDATE accounts SET n = ?", [.Int(7)], 0)?
+            assert (try sql"SELECT n FROM accounts".scalar<i64>()) is .Err(.Busy)
+            assert (try sql.Db.run(.In(tx), .Exec, "DROP TABLE accounts", [], 0)) is .Err(.Usage)
+            sql.Db.rollback(tx)?
+            assert sql"SELECT n FROM accounts".scalar<i64>()? == 3
+            let count = sql.tx_write(|mut write: sql.Tx| -> i64 {
+                let value = 11i64
+                write.exec(sql"UPDATE accounts SET n = $value")?
+            })?
+            assert count == 1
+            let id = sql.Db.begin(.Immediate)?
+            sql.Db.run_savepoint(id, .Save, 1)?
+            let _ = sql.Db.run(.In(id), .Exec, "UPDATE accounts SET n = 23", [], 0)?
+            sql.Db.run_savepoint(id, .Rollback, 1)?
+            sql.Db.run_savepoint(id, .Release, 1)?
+            sql.Db.commit(id)?
+            assert sql"SELECT n FROM accounts".scalar<i64>()? == 11
+        }
+    }
+}
+
+test "binding handles empty and nullable values and refuses to return truncated cells" {
+    provide { Native, std.sys.SystemEnv } {
+        if std.sys.Env.var("VAMP_MYSQL_TEST_SOCKET") is .None { std.r#test.skip("set VAMP_MYSQL_TEST_SOCKET") }
+        provide { Open(fixture()) } {
+            sql.Db.exec_script("CREATE TEMPORARY TABLE nullable_values (
+                id BIGINT PRIMARY KEY, label VARCHAR(20), payload BLOB, visible BOOLEAN
+            ) ENGINE=InnoDB")?
+            let params: Vec<sql.Val> = [.Int(1), .Text(""), .Bytes([]), .Bool(false)]
+            let _ = sql.exec("INSERT INTO nullable_values VALUES (?, ?, ?, ?)", params)?
+            let _ = sql.exec("INSERT INTO nullable_values VALUES (?, ?, ?, ?)", [.Int(2), .Null, .Null, .Bool(true)])?
+            let .Rows { rows } = sql.Db.run(.Auto, .Query,
+                "SELECT label, payload, visible FROM nullable_values ORDER BY id", [], 0)?
+                else { assert false; return }
+            assert rows.items.len() == 2
+            assert rows.items[0].vals == [.Text(""), .Bytes([]), .Int(0)]
+            assert rows.items[1].vals == [.Null, .Null, .Int(1)]
+            assert (try sql"SELECT REPEAT('x', 65537)".scalar<str>()) is .Err(.Decode)
+            assert sql"SELECT COUNT(*) FROM nullable_values".scalar<i64>()? == 2
+            let tx = sql.Db.begin(.Deferred)?
+            let _ = sql.Db.run(.In(tx), .Exec, "INSERT INTO nullable_values (id) VALUES (3)", [], 0)?
+            assert (try sql.Db.run(.In(tx), .Exec, "INSERT INTO nullable_values (id) VALUES (1)", [], 0)) is .Err(.UniqueViolation)
+            assert (try sql.Db.commit(tx)) is .Err(.Transaction)
+            sql.Db.rollback(tx)?
+            assert sql"SELECT COUNT(*) FROM nullable_values".scalar<i64>()? == 2
+        }
+    }
+}

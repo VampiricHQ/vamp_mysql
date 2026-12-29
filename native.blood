@@ -1,0 +1,32 @@
+namespace vamp_mysql
+
+// MariaDB Connector/C 3.x. Keep native handles and pointers within this package.
+pub shareable extern service Native {
+    priv fn version() -> u64 = "mysql_get_client_version"
+    priv fn init(raw: u64) -> u64 = "mysql_init"
+    priv fn set(db: u64, option: i32, @ptr value: [u8]) -> i32 = "mysql_options"
+    priv fn connect(db: u64, @ptr host: [u8], @ptr user: [u8], @ptr password: [u8],
+                    @ptr database: [u8], port: u32, @ptr socket: [u8], flags: u64) -> u64 = "mysql_real_connect"
+    priv fn cipher(db: u64) -> u64 = "mysql_get_ssl_cipher"
+    priv fn close(db: u64) = "mysql_close"
+    priv fn query(db: u64, @ptr text: [u8], len: u64) -> i32 = "mysql_real_query"
+    priv fn error(db: u64) -> u32 = "mysql_errno"
+    priv fn statement(db: u64) -> u64 = "mysql_stmt_init"
+    priv fn dispose(stmt: u64) -> u8 = "mysql_stmt_close"
+    priv fn prepare(stmt: u64, @ptr text: [u8], len: u64) -> i32 = "mysql_stmt_prepare"
+    priv fn execute(stmt: u64) -> i32 = "mysql_stmt_execute"
+    priv fn params(stmt: u64) -> u64 = "mysql_stmt_param_count"
+    priv fn fields(stmt: u64) -> u32 = "mysql_stmt_field_count"
+    priv fn changes(stmt: u64) -> u64 = "mysql_stmt_affected_rows"
+    priv fn reason(stmt: u64) -> u32 = "mysql_stmt_errno"
+    priv fn bind(stmt: u64, @ptr mut descriptors: [u64]) -> u8 = "mysql_stmt_bind_param"
+    priv fn result(stmt: u64, @ptr mut descriptors: [u64]) -> u8 = "mysql_stmt_bind_result"
+    priv fn fetch(stmt: u64) -> i32 = "mysql_stmt_fetch"
+    priv fn metadata(stmt: u64) -> u64 = "mysql_stmt_result_metadata"
+    priv fn field(meta: u64, index: u32) -> u64 = "mysql_fetch_field_direct"
+    priv fn release(meta: u64) = "mysql_free_result"
+    priv fn allocate(count: u64, size: u64) -> u64 = "calloc"
+    priv fn free(raw: u64) = "free"
+    priv fn put(address: u64, @ptr source: [u8], count: u64) -> u64 = "memmove"
+    priv fn copy(@ptr mut dest: [u8], address: u64, count: u64) -> u64 = "memcpy"
+}
