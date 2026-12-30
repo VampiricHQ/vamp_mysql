@@ -7,7 +7,7 @@ Use Blood’s `sql.Db` API with MySQL. The adapter is written in Blood 0.0.24 an
 Install MariaDB Connector/C with its development library (`libmariadb`). This experimental release targets little-endian LP64 systems. Tests used Linux x86-64, Connector/C 3.4.12 and MySQL 8.4.13. The native binding layout is specific to Connector/C. Do not substitute Oracle’s `libmysqlclient`.
 
 ```sh
-blood pkg add github:maplepreneur/vamp_mysql@v0.0.1 --caps Clock --allow-ffi
+blood pkg add github:VampiricHQ/vamp_mysql@v0.0.1 --caps Clock --allow-ffi
 ```
 
 Use the standard `sql` package in your app. Review native access before linking. The connector has access to the network, Unix sockets and the CA files you configure.
