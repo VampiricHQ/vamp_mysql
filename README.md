@@ -4,6 +4,8 @@ Use Blood’s `sql.Db` API with MySQL. The adapter is written in Blood 0.0.24 an
 
 ## Install
 
+The CLI skips the [local setup](https://github.com/VampiricHQ/web/blob/main/CONTRIBUTING.md#extension-setup) prompt because [setup.blood](setup.blood) declares no tasks. Supply connection settings and review your SQL dialect before applying any migrations.
+
 Install MariaDB Connector/C with its development library (`libmariadb`). This experimental release targets little-endian LP64 systems. Tests used Linux x86-64, Connector/C 3.4.12 and MySQL 8.4.13. The native binding layout is specific to Connector/C. Do not substitute Oracle’s `libmysqlclient`.
 
 ```sh
